@@ -1,0 +1,11 @@
+.venv/
+.venv.previous*/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.jupyter/
+data/
+data/raw/
+models/
+outputs/
+archives/
