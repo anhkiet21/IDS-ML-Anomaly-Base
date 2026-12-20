@@ -22,41 +22,6 @@ def new_preparation_run(root):
             number += 1
 
 
-def resolve_data_folder(root, folder, kind):
-    from baseline_run import frozen_preparation
-    root = Path(root).resolve()
-    if kind not in {'if', 'ae'}:
-        raise ValueError('kind must be if or ae')
-    current = frozen_preparation(root)
-    if folder != 'latest':
-        requested = (root/'data'/folder).resolve()
-        if requested != (root/current[f'{kind}_data_path']).resolve():
-            raise ValueError('Không được nạp dữ liệu đã xử lý từ baseline trước.')
-    pointer = root/'data/latest_preparation.json'
-    if not pointer.is_file():
-        raise FileNotFoundError('Chạy hết notebook 01 từ raw trước: thiếu data/latest_preparation.json')
-    state = json.loads(pointer.read_text(encoding='utf-8'))
-    if state != current:
-        raise ValueError('Con trỏ latest không thuộc baseline mới đang hoạt động.')
-    if state.get('status') != 'complete':
-        raise ValueError('Lần chuẩn bị dữ liệu được chọn chưa hoàn tất.')
-    run = (root/state['run_root']).resolve()
-    if not run.is_relative_to(root/'data/preparation_runs'):
-        raise ValueError('Run directory must stay inside data/preparation_runs.')
-    target = (root/state[f'{kind}_data_path']).resolve()
-    if not target.is_relative_to(run):
-        raise ValueError('Prepared data path is outside the completed run.')
-    path = target/'manifest.json'
-    if not path.is_file() or manifest_hash(path) != state[f'{kind}_manifest_sha256']:
-        raise ValueError('Manifest của dữ liệu đã thay đổi hoặc không còn tồn tại.')
-    manifest = json.loads(path.read_text(encoding='utf-8'))
-    if manifest['preparation_id'] != state[f'{kind}_preparation_id']:
-        raise ValueError('Preparation identity differs from the completed run.')
-    if manifest['scaling_applied'] is not (kind == 'ae'):
-        raise ValueError('IF needs unscaled data; AE needs its own transformed data.')
-    return target
-
-
 def publish_preparation(root, run, if_folder, ae_folder, *, publish_latest=True):
     """Switch latest only after verification of a fully rebuilt run."""
     root, run = Path(root).resolve(), Path(run).resolve()

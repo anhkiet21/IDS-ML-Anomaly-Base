@@ -17,11 +17,6 @@ FEATURES = [0.5, 0.75, 1.0]
 SEEDS = [7, 42, 2026]
 
 
-def verify_historical_artifacts():
-    """Compatibility entry point: validate ONLY the current fresh baseline."""
-    return verify_active_run(ROOT)
-
-
 def runner():
     verify_active_run(ROOT)
     out = active_run_root(ROOT) / 'if_ae_comparison'

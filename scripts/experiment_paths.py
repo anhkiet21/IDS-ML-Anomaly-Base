@@ -1,12 +1,9 @@
 """Readable artifact locations without changing registered experiment identities."""
-import ast
-import hashlib
 import json
 from pathlib import Path
 import re
 
 
-CONTRACT = Path(__file__).with_name('experiment_layout_contract.json')
 
 
 def _word(value):
@@ -88,52 +85,3 @@ def resolve_preparation_path(root, recorded_path):
     if not result.is_relative_to(preparation):
         raise ValueError('Refusing prepared data from outside the active fresh baseline.')
     return result
-
-
-class _LayoutOnly(ast.NodeTransformer):
-    """Undo only the permitted storage changes before comparing whole modules."""
-    helper_names = {'registered_implementation_sha256', 'trial_folder', 'resolve_preparation_path'}
-
-    def visit_Module(self, node):
-        node.body = [item for item in node.body if not (
-            isinstance(item, ast.ImportFrom) and item.module == 'experiment_paths'
-            and all(alias.name in self.helper_names and alias.asname is None for alias in item.names))]
-        return self.generic_visit(node)
-
-    def visit_Assign(self, node):
-        node = self.generic_visit(node)
-        if (len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
-                and node.targets[0].id == 'OUT' and isinstance(node.value, ast.BinOp)
-                and isinstance(node.value.left, ast.Name) and node.value.left.id == 'ROOT'
-                and isinstance(node.value.op, ast.Div) and isinstance(node.value.right, ast.Constant)
-                and node.value.right.value == 'outputs/experiments'):
-            node.value.right.value = 'outputs/controlled_20261108'
-        return node
-
-    def visit_Call(self, node):
-        node = self.generic_visit(node)
-        if not isinstance(node.func, ast.Name) or node.keywords:
-            return node
-        if node.func.id == 'registered_implementation_sha256':
-            node.func.id = 'digest'
-        elif (node.func.id == 'trial_folder' and len(node.args) in {2, 3}
-                and isinstance(node.args[0], ast.Name) and node.args[0].id == 'OUT'
-                and (len(node.args) == 2 or isinstance(node.args[2], ast.Name)
-                     and node.args[2].id == 'identity')):
-            return ast.BinOp(left=ast.BinOp(left=node.args[0], op=ast.Div(),
-                             right=ast.Constant(value='trials')), op=ast.Div(), right=node.args[1])
-        elif (node.func.id == 'resolve_preparation_path' and len(node.args) == 2
-                and isinstance(node.args[0], ast.Name) and node.args[0].id == 'ROOT'):
-            return ast.BinOp(left=node.args[0], op=ast.Div(), right=node.args[1])
-        return node
-
-
-def normalized_algorithm_sha256(source):
-    tree = _LayoutOnly().visit(ast.parse(source))
-    canonical = ast.dump(tree, annotate_fields=True, include_attributes=False)
-    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
-
-
-def registered_implementation_sha256(path):
-    """Register the current implementation; never impersonate old source hashes."""
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()

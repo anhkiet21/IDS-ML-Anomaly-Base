@@ -5,15 +5,15 @@ selections, checkpoints and scores are never input to a new baseline.
 """
 from pathlib import Path
 from copy import deepcopy
-import gc,hashlib,json,os,platform,random,time
-import joblib,numpy as np,pandas as pd,torch,sklearn
+import gc,hashlib,json,random,time
+import joblib,numpy as np,pandas as pd,torch
 from torch import nn
 from sklearn.ensemble import IsolationForest
 from sklearn.metrics import roc_auc_score,average_precision_score
 from ae_training import make_model
 from experiment_paths import trial_folder
 from baseline_run import (active_run_root, assert_output_in_active_run,
-                          baseline_run_id, frozen_preparation, initial_configs)
+                          baseline_run_id, frozen_preparation)
 
 ROOT=Path(__file__).resolve().parents[1]
 OUT=None
@@ -42,43 +42,6 @@ def progress(**kw):
 
 def digest(path):
     with Path(path).open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
-
-def register_protocol():
-    current_output()
-    if_base=initial_configs()['IF']
-    anchor=dict(if_base,n_estimators=300,max_samples=8192,max_features=0.5)
-    if_trials=[dict(name='IF_default',group='initial',config=if_base)]
-    for field,values in [('n_estimators',[100,300,500]),('max_samples',[256,2048,8192,16384]),('max_features',[0.5,0.75,1.0])]:
-        for v in values:if_trials.append(dict(name=f'IF_{field}_{v}',group=field,config=dict(anchor,**{field:v})))
-    ae_base=initial_configs()['AE']
-    ae_anchor=dict(ae_base,batch_size=512,max_epochs=100)
-    ae_trials=[dict(name='AE_initial',group='initial',config=ae_base)]
-    for field,values in [('batch_size',[256,512,4096]),('latent',[4,8,16]),('learning_rate',[0.0003,0.001,0.003])]:
-        for v in values:
-            cfg=dict(ae_anchor)
-            if field=='latent':cfg['hidden_dims']=[64,32,v,32,64]
-            else:cfg[field]=v
-            ae_trials.append(dict(name=f'AE_{field}_{v}',group=field,config=cfg))
-    protocol=dict(version='2.0',baseline_run_id=baseline_run_id(ROOT),historical_reuse_allowed=False,
-        implementation_sha256=digest(__file__),registered_utc=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),
-        source_preparation=json.loads((OUT/'frozen_preparation.json').read_text(encoding='utf-8')),
-        target_fpr=0.01,threshold_method='higher',attack_rule='score > threshold',
-        selection=dict(dataset='B',partition='development_all',proxy_threshold_partition='development_benign',
-            rank=['maximum macro attack recall across classes present on development','maximum binary F1','lexicographic canonical config for ties'],
-            attack_labels_used_for_hyperparameter_selection=True,attack_labels_used_for_model_fit=False,
-            calibration_used_for_selection=False,test_used_for_selection=False),
-        if_trials=if_trials,ae_trials=ae_trials,matched_ab=True,extra_seeds=[7,2026],
-        uncertainty=dict(method='paired bootstrap of complete TEST minutes',replicates=2000,seed=20261108),
-        limitation='Historical TEST has previously been inspected. All current TEST results are exploratory.',
-        machine=dict(platform=platform.platform(),processor=platform.processor(),python=platform.python_version(),
-                     numpy=np.__version__,sklearn=sklearn.__version__,torch=torch.__version__,cpu_threads=4))
-    p=OUT/'protocol.json'
-    if p.exists():
-        saved=json.loads(p.read_text(encoding='utf-8'))
-        for key in ['implementation_sha256','source_preparation','target_fpr','selection','if_trials','ae_trials','extra_seeds','uncertainty']:
-            assert saved[key]==protocol[key],f'Protocol changed: {key}'
-        return saved
-    write(p,protocol);return protocol
 
 def data(family,variant,final=False):
     current_output()
@@ -192,35 +155,6 @@ def selection_rank(trial):
     m=trial['development']
     return (-m['macro_attack_recall'],-m['f1'],json.dumps(trial['config'],sort_keys=True))
 
-def run_development():
-    protocol=register_protocol();records=[];chosen={}
-    for family,field in [('IF','if_trials'),('AE','ae_trials')]:
-        candidates=[]
-        for planned in protocol[field]:
-            trial=train_trial(family,'B',planned['config']);candidates.append(trial)
-            records.append(dict(family=family,name=planned['name'],group=planned['group'],key=trial['key'],
-                config=json.dumps(planned['config']),**trial['development'],**trial['training']))
-            pd.DataFrame(records).to_csv(OUT/'development_sweep.csv',index=False)
-        # Repeated anchor points in different one-factor groups are intentional.
-        unique={x['key']:x for x in candidates};best=min(unique.values(),key=selection_rank)
-        chosen[family]=dict(initial_key=candidates[0]['key'],initial_config=candidates[0]['config'],
-            selected_key=best['key'],selected_config=best['config'],development=best['development'])
-        write(OUT/'selection_in_progress.json',chosen)
-    # Freeze final tasks before seeing Calibration/Test scores.
-    tasks=[]
-    for family in ['IF','AE']:
-        for variant in ['A','B']:
-            for condition in ['initial','selected']:
-                tasks.append(dict(family=family,variant=variant,condition=condition,seed=42,config=chosen[family][condition+'_config']))
-        for seed in protocol['extra_seeds']:
-            cfg=dict(chosen[family]['selected_config']);cfg['random_state' if family=='IF' else 'seed']=seed
-            tasks.append(dict(family=family,variant='B',condition='selected_seed',seed=seed,config=cfg))
-    locked=dict(protocol_sha256=digest(OUT/'protocol.json'),chosen=chosen,tasks=tasks,
-                selected_using='DEVELOPMENT only; class-macro attack recall at proxy FPR<=1%',historical_test_previously_inspected=True)
-    write(OUT/'selection_locked.json',locked)
-    progress(stage='development_complete',selection_locked_sha256=digest(OUT/'selection_locked.json'))
-    print('SELECTION LOCKED',chosen,flush=True);return locked
-
 def load_model(trial):
     current_output()
     if trial.get('baseline_run_id')!=baseline_run_id(ROOT):
@@ -231,34 +165,3 @@ def load_model(trial):
     if trial['family']=='IF':return joblib.load(folder/'model.joblib')
     checkpoint=torch.load(folder/'model.pt',map_location='cpu',weights_only=True)
     model=make_model(checkpoint['n_features'],checkpoint['config']);model.load_state_dict(checkpoint['state_dict']);return model
-
-def run_final():
-    locked=json.loads((OUT/'selection_locked.json').read_text(encoding='utf-8'))
-    assert locked['protocol_sha256']==digest(OUT/'protocol.json')
-    lock_hash=digest(OUT/'selection_locked.json');records=[]
-    # Complete all prescribed fits, with configuration choices already locked,
-    # before the first Calibration/Test score is computed in this experiment.
-    for task in locked['tasks']:train_trial(task['family'],task['variant'],task['config'])
-    for task in locked['tasks']:
-        trial=train_trial(task['family'],task['variant'],task['config']);folder=trial_folder(OUT,trial['key'])
-        if (folder/'test_result.json').exists():result=json.loads((folder/'test_result.json').read_text(encoding='utf-8'))
-        else:
-            d=data(task['family'],task['variant'],final=True);model=load_model(trial)
-            cs=score(model,d,d['calibration']);threshold=float(np.quantile(cs,.99,method='higher'))
-            calibration_fpr=float(np.mean(cs>threshold));assert calibration_fpr<=.01+1e-12
-            started=time.perf_counter();s=score(model,d,d['test']);seconds=time.perf_counter()-started
-            mm,per,pred=metrics(d['y'][d['test']],s,threshold,d['labels'][d['test']],d['manifest']['original_labels'])
-            np.savez_compressed(folder/'test_predictions.npz',row_position=d['test'],Row_ID=d['row_ids'][d['test']],
-                is_attack=d['y'][d['test']],label_code=d['labels'][d['test']],score=s,predicted_attack=pred)
-            np.savez_compressed(folder/'calibration_scores.npz',row_position=d['calibration'],score=cs)
-            pd.DataFrame(per).to_csv(folder/'test_recall_by_attack.csv',index=False)
-            result=dict(**mm,threshold=threshold,calibration_fpr=calibration_fpr,target_fpr=.01,
-                test_score_seconds=seconds,test_rows=len(s),selection_locked_sha256=lock_hash,**trial['training'])
-            write(folder/'test_result.json',result);del model,d;gc.collect()
-        records.append(dict(family=task['family'],variant=task['variant'],condition=task['condition'],seed=task['seed'],
-            key=trial['key'],n_features=trial['n_features'],config=json.dumps(task['config']),**result))
-        pd.DataFrame(records).to_csv(OUT/'final_results.csv',index=False)
-        progress(stage='final_evaluation',completed=len(records),total=len(locked['tasks']),last_trial=trial['key'])
-        print('TEST RESULT',task['family'],task['variant'],task['condition'],task['seed'],result,flush=True)
-    assert lock_hash==digest(OUT/'selection_locked.json')
-    progress(stage='experiments_complete',completed=len(records));return pd.DataFrame(records)
